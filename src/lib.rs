@@ -210,12 +210,42 @@ fn load_models() -> Value {
     }
 }
 
+fn error_semantics() -> Value {
+    json!([
+        {
+            "semantic": "relogin_required",
+            "codes": ["deveco_relogin", "deveco_jwt_rejected", "deveco_login_expired", "deveco_token_rejected"]
+        },
+        {
+            "semantic": "service_restricted",
+            "codes": ["deveco_service_restricted"]
+        },
+        {
+            "semantic": "verification_required",
+            "codes": ["deveco_verification_required"]
+        },
+        {
+            "semantic": "account_ineligible",
+            "codes": ["deveco_account_ineligible", "deveco_region_blocked"]
+        },
+        {
+            "semantic": "quota_exhausted",
+            "codes": ["deveco_quota_exhausted"]
+        },
+        {
+            "semantic": "no_usage_retry",
+            "codes": ["deveco_usage_empty"]
+        }
+    ])
+}
+
 fn metadata() -> Value {
     use sdk::error_rules::{attach, class};
     let meta = json!({
         "id": PROVIDER,
         "label": LABEL,
         "order": 120,
+        "error_semantics": error_semantics(),
         "capabilities": {
             "chat": true, "stateful": false, "refresh": true, "model_refresh": true,
             "usage": true, "checkin": false, "claims": false, "web_login": true,
@@ -250,9 +280,27 @@ fn metadata() -> Value {
     attach(
         meta,
         vec![
-            class("rate_limit", &[429], &["deveco_quota_limited"]),
-            class("auth", &[401, 403], &["deveco_token_rejected"]),
-            class("unsupported", &[451], &["deveco_region_blocked"]),
+            class("rate_limit", &[429], &["deveco_quota_limited", "deveco_quota_exhausted"]),
+            class(
+                "auth",
+                &[401],
+                &[
+                    "deveco_token_rejected",
+                    "deveco_relogin",
+                    "deveco_jwt_rejected",
+                    "deveco_login_expired",
+                ],
+            ),
+            class(
+                "unsupported",
+                &[403, 451],
+                &[
+                    "deveco_service_restricted",
+                    "deveco_verification_required",
+                    "deveco_account_ineligible",
+                    "deveco_region_blocked",
+                ],
+            ),
             class("transient", &[500, 502, 503, 504], &[]),
         ],
         vec![],
@@ -329,24 +377,29 @@ fn exchange_with(jwt: &str, refresh: bool, extra: Value) -> Result<Value> {
     let status = response.status;
     let bytes = response.bytes(MAX_ERROR_BYTES).map_err(transport)?;
     if !(200..300).contains(&status) {
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(&bytes).to_string();
         let snippet: String = text.trim().chars().take(160).collect();
-        let detail = if snippet.is_empty() {
-            String::new()
-        } else {
-            format!("：{snippet}")
-        };
+        let detail = detail_suffix(&snippet);
+        let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if let Some(kind) = account_failure_from(&parsed, &text) {
+            return Err(kind.error(&detail));
+        }
         return Err(Error::http(status, format!("DevEco 登录校验返回 HTTP {status}{detail}"))
             .with_code("deveco_jwt_rejected"));
     }
     let body: Value = serde_json::from_slice(&bytes)
         .map_err(|_| Error::http(502, "DevEco 登录校验没有返回 JSON").with_code("deveco_jwt_rejected"))?;
     if body["status"].as_bool() != Some(true) {
-        return Err(Error::http(
-            401,
-            body["message"].as_str().unwrap_or("DevEco 拒绝了这个 JWT，请重新登录后再粘贴"),
-        )
-        .with_code("deveco_jwt_rejected"));
+        let message = body_message(&body);
+        let message = if message.is_empty() {
+            "DevEco 拒绝了这个 JWT，请重新登录后再粘贴".to_string()
+        } else {
+            message
+        };
+        if let Some(kind) = account_failure(&message, upstream_error_code(&body)) {
+            return Err(kind.error(&format!("：{message}")));
+        }
+        return Err(Error::http(401, message).with_code("deveco_jwt_rejected"));
     }
     let info = &body["userInfo"];
     let access = info["accessToken"]
@@ -431,6 +484,8 @@ fn build_account(imported: import::Imported, preferred: Option<&str>) -> Result<
                 entry["name"] = json!(name);
                 entry
             }
+            // 账号限制 / 实名 / 白名单不是令牌问题，有 access 也不该伪装成成功。
+            Err(error) if is_account_failure_code(error.code.as_deref()) => return Err(error),
             // JWT 过期但文件里还有 access：先按一次性账号导入，至少能马上对话。
             Err(error) => match imported.access.as_deref() {
                 Some(access) if !access.is_empty() => json!({
@@ -603,23 +658,40 @@ fn usage_report() -> Result<Value> {
     let response = http::open("POST", USAGE_QUOTA, headers, Some(&json!({}))).map_err(transport)?;
     let status = response.status;
     let bytes = response.bytes(MAX_ERROR_BYTES).map_err(transport)?;
-    let body: Value = serde_json::from_slice(&bytes).map_err(|_| {
-        Error::http(502, "DevEco 额度接口没有返回 JSON").with_code("deveco_usage_query")
-    })?;
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    let snippet: String = text.chars().take(200).collect();
     if matches!(status, 401 | 403) {
+        if let Some(kind) = account_failure_from(&body, &text) {
+            return Err(kind.error(&detail_suffix(&snippet)));
+        }
         return Err(Error::http(401, "DevEco Code 拒绝了令牌，请重新登录")
             .with_code("deveco_token_rejected"));
     }
+    if status == 451 {
+        return Err(Error::http(
+            451,
+            format!("DevEco Code 在当前地区/合规状态下不可用{}", detail_suffix(&snippet)),
+        )
+        .with_code("deveco_region_blocked"));
+    }
     if !(200..300).contains(&status) {
-        let snippet: String = String::from_utf8_lossy(&bytes).chars().take(200).collect();
         return Err(Error::http(502, format!("DevEco 额度接口返回 HTTP {status}: {snippet}"))
             .with_code("deveco_usage_query"));
     }
+    if body.is_null() {
+        return Err(Error::http(502, "DevEco 额度接口没有返回 JSON").with_code("deveco_usage_query"));
+    }
     if body["code"].as_i64().is_some_and(|code| code != 200) {
-        let message = body["message"]
-            .as_str()
-            .or_else(|| body["errorMsg"].as_str())
-            .unwrap_or("未知错误");
+        let message = body_message(&body);
+        let message = if message.is_empty() {
+            "未知错误".to_string()
+        } else {
+            message
+        };
+        if let Some(kind) = account_failure(&message, upstream_error_code(&body)) {
+            return Err(kind.error(&format!("：{message}")));
+        }
         return Err(Error::http(502, format!("DevEco 额度接口返回：{message}"))
             .with_code("deveco_usage_query"));
     }
@@ -800,24 +872,30 @@ fn forward(mut params: Value) -> Result<()> {
     if !(200..300).contains(&response.status) {
         let status = response.status;
         let bytes = response.bytes(MAX_ERROR_BYTES).map_err(transport)?;
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(&bytes).to_string();
         let snippet: String = text.chars().take(400).collect();
         let parsed: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
         let upstream_code = upstream_error_code(&parsed);
         // 上游原始文案尽量带上：宿主 classify 会把这条 message 原样回给客户端。
-        let detail = if snippet.trim().is_empty() {
-            String::new()
-        } else {
-            format!("：{snippet}")
-        };
+        let detail = detail_suffix(&snippet);
         let mut failure = match status {
-            401 | 403 => Error::http(
-                401,
-                format!("DevEco Code 拒绝了令牌（HTTP {status}），请重新导入 JWT 或 access token{detail}"),
-            )
-            .with_code("deveco_token_rejected"),
-            429 => Error::http(429, format!("DevEco Code 限流或额度已用尽，请稍后重试{detail}"))
-                .with_code("deveco_quota_limited"),
+            401 | 403 => match account_failure_from(&parsed, &text) {
+                Some(kind) => kind.error(&detail),
+                None => Error::http(
+                    401,
+                    format!("DevEco Code 拒绝了令牌（HTTP {status}），请重新导入 JWT 或 access token{detail}"),
+                )
+                .with_code("deveco_token_rejected"),
+            },
+            429 => {
+                if quota_exhausted(&format!("{} {text}", body_message(&parsed))) {
+                    Error::http(429, format!("DevEco Code 额度已用尽{detail}"))
+                        .with_code("deveco_quota_exhausted")
+                } else {
+                    Error::http(429, format!("DevEco Code 限流或额度已用尽，请稍后重试{detail}"))
+                        .with_code("deveco_quota_limited")
+                }
+            }
             451 => Error::http(451, format!("DevEco Code 在当前地区/合规状态下不可用{detail}"))
                 .with_code("deveco_region_blocked"),
             _ => Error::http(status, format!("DevEco Code 返回 HTTP {status}{detail}")),
@@ -872,6 +950,205 @@ fn upstream_error_code(body: &Value) -> Option<i64> {
     })
 }
 
+/// 上游业务错误的统一文案提取：401/403 的暂停、实名、白名单提示不一定在
+/// `error.message`，也可能是顶层 `message` / `errorMsg` 或纯文本。
+fn body_message(body: &Value) -> String {
+    let candidates = [
+        body["error"]["message"].as_str(),
+        body["message"].as_str(),
+        body["errorMsg"].as_str(),
+        body["msg"].as_str(),
+        body["error"].as_str(),
+    ];
+    let mut parts: Vec<&str> = Vec::new();
+    for value in candidates.into_iter().flatten() {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !parts.iter().any(|part| *part == trimmed) {
+            parts.push(trimmed);
+        }
+    }
+    parts.join(" ")
+}
+
+fn detail_suffix(snippet: &str) -> String {
+    let snippet = snippet.trim();
+    if snippet.is_empty() {
+        String::new()
+    } else {
+        format!("：{snippet}")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AccountFailure {
+    ServiceRestricted,
+    VerificationRequired,
+    AccountIneligible,
+}
+
+impl AccountFailure {
+    fn code(self) -> &'static str {
+        match self {
+            Self::ServiceRestricted => "deveco_service_restricted",
+            Self::VerificationRequired => "deveco_verification_required",
+            Self::AccountIneligible => "deveco_account_ineligible",
+        }
+    }
+
+    fn message(self) -> &'static str {
+        match self {
+            Self::ServiceRestricted => "DevEco Code 账号服务受限（账号被暂停或限制使用）",
+            Self::VerificationRequired => "DevEco Code 账号需要完成身份验证",
+            Self::AccountIneligible => "DevEco Code 账号暂无使用资格（未通过白名单或审核）",
+        }
+    }
+
+    fn error(self, detail: &str) -> Error {
+        Error::http(403, format!("{}{detail}", self.message())).with_code(self.code())
+    }
+}
+
+fn is_account_failure_code(code: Option<&str>) -> bool {
+    matches!(
+        code,
+        Some(
+            "deveco_service_restricted"
+                | "deveco_verification_required"
+                | "deveco_account_ineligible"
+                | "deveco_region_blocked"
+        )
+    )
+}
+
+fn account_failure(text: &str, upstream_code: Option<i64>) -> Option<AccountFailure> {
+    if matches!(upstream_code, Some(4050 | 4051)) {
+        return Some(AccountFailure::AccountIneligible);
+    }
+    let lower = text.to_ascii_lowercase();
+    if [
+        "暂时暂停",
+        "暂停使用",
+        "暂停服务",
+        "暂停访问",
+        "被暂停",
+        "封禁",
+        "封号",
+        "账号被封",
+        "账户被封",
+        "冻结",
+        "异常使用",
+        "多次异常",
+        "访问受限",
+        "账户受限",
+        "账号受限",
+        "服务受限",
+        "限制使用",
+        "禁止使用",
+        "权限将于",
+        "temporarily suspended",
+        "account suspended",
+        "account banned",
+        "account restricted",
+        "access restricted",
+        "service restricted",
+        "abnormal usage",
+        "account frozen",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+    {
+        return Some(AccountFailure::ServiceRestricted);
+    }
+    if [
+        "实名认证",
+        "未实名",
+        "请实名",
+        "身份验证",
+        "验证身份",
+        "验证您的身份",
+        "人脸识别",
+        "人脸验证",
+        "安全验证",
+        "需要完成验证",
+        "请完成验证",
+        "verify your identity",
+        "identity verification",
+        "verification required",
+        "complete verification",
+        "real-name verification",
+        "real name verification",
+        "please verify",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+    {
+        return Some(AccountFailure::VerificationRequired);
+    }
+    if [
+        "白名单",
+        "未开通",
+        "尚未开通",
+        "无使用资格",
+        "没有资格",
+        "不符合资格",
+        "暂无资格",
+        "审核未通过",
+        "申请未通过",
+        "审批未通过",
+        "未通过审核",
+        "等待审核",
+        "审核中",
+        "not whitelisted",
+        "not in whitelist",
+        "whitelist",
+        "not eligible",
+        "access not enabled",
+        "application denied",
+        "application pending",
+        "under review",
+        "approval pending",
+        "response_code_not_whitelist",
+        "response_code_whitelist_review",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+    {
+        return Some(AccountFailure::AccountIneligible);
+    }
+    None
+}
+
+fn account_failure_from(body: &Value, raw: &str) -> Option<AccountFailure> {
+    let mut text = body_message(body);
+    if !raw.trim().is_empty() {
+        text.push(' ');
+        text.push_str(raw);
+    }
+    account_failure(&text, upstream_error_code(body))
+}
+
+fn quota_exhausted(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    [
+        "额度已用尽",
+        "额度用完",
+        "额度已用完",
+        "配额已用尽",
+        "超出额度",
+        "超出配额",
+        "token已用尽",
+        "token 已用尽",
+        "quota exhausted",
+        "quota exceeded",
+        "insufficient quota",
+        "usage quota",
+        "daily quota",
+        "token quota",
+    ]
+    .iter()
+    .any(|keyword| lower.contains(keyword))
+}
+
 /// 内容策略拦截的弱识别：上游没有统一业务码，只能在文案上找典型措辞。
 fn content_blocked(message: &str, provider_code: Option<&str>) -> bool {
     let text = message.to_ascii_lowercase();
@@ -900,18 +1177,26 @@ fn content_blocked(message: &str, provider_code: Option<&str>) -> bool {
 /// kind（如以前误用的 auth / rate_limit / transient）会让整次分类解析失败，宿主把
 /// 所有上游错误退化成 Fatal 并吞掉原始文案。
 fn classify(status: u16, body: &Value) -> Value {
-    let message = body["error"]["message"]
-        .as_str()
-        .or_else(|| body["message"].as_str())
-        .unwrap_or("")
-        .to_string();
+    let message = body_message(body);
     let provider_code = body["providerCode"]
         .as_str()
         .or_else(|| body["error"]["code"].as_str());
     let upstream_code = upstream_error_code(body);
 
-    if status == 401 || status == 403 {
-        return json!({ "kind": "token_expired", "message": message });
+    if matches!(status, 401 | 403 | 451) {
+        // 账号暂停 / 实名 / 白名单不是 token 过期，不能触发刷新或误导重登；
+        // 返回 fatal 并保留原始文案，由 provider.info 的 error_semantics 决定账号处理。
+        if account_failure(&message, upstream_code).is_some() {
+            return json!({
+                "kind": "fatal",
+                "status": status,
+                "message": message,
+                "upstream_code": upstream_code
+            });
+        }
+        if matches!(status, 401 | 403) {
+            return json!({ "kind": "token_expired", "message": message });
+        }
     }
     if status == 429 {
         let reset_at = body["resetAt"]
@@ -1254,7 +1539,9 @@ fn web_start(params: &Value) -> Result<Value> {
              宿主能自动捕获就直接完成；如果显示打不开，把地址栏那条完整地址粘到下面的输入框。"
         ),
         "external_browser": false,
-        "allowed_hosts": ["cn.devecostudio.huawei.com"],
+        // 华为账号登录会跳到 oauth-login / developer 等 *.huawei.com 域名；
+        // 桌面登录窗口按后缀匹配 allowedHosts，只写 cn.devecostudio.huawei.com 会被拦。
+        "allowed_hosts": ["cn.devecostudio.huawei.com", "huawei.com"],
         "login_ui": {
             "browserMode": "choice", "manualCallback": true, "callbackInput": "url",
             "captureCallback": true, "cookieCapture": null,
@@ -1348,6 +1635,7 @@ fn web_callback(params: &Value) -> Result<Value> {
                 "desktop": false
             })));
         }
+        Err(error) if is_account_failure_code(error.code.as_deref()) => return Err(error),
         Err(error) => notes.push(format!("jwToken/check: {} · {claims}", error.message)),
     }
 
@@ -1363,6 +1651,7 @@ fn web_callback(params: &Value) -> Result<Value> {
                 "desktop": false
             })));
         }
+        Err(error) if is_account_failure_code(error.code.as_deref()) => return Err(error),
         Err(error) => notes.push(format!("jwToken/check+appid: {}", error.message)),
     }
 
@@ -1377,6 +1666,7 @@ fn web_callback(params: &Value) -> Result<Value> {
                 "desktop": false
             })));
         }
+        Err(error) if is_account_failure_code(error.code.as_deref()) => return Err(error),
         Err(error) => notes.push(format!("jwToken/check refresh=true: {}", error.message)),
     }
 
@@ -1531,8 +1821,9 @@ fn handle(method: &str, params: Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::{
-        align_official_messages, classify, conversation_key, hex, project_id, reset_millis,
-        session_id_for, uuid32_stable, OFFICIAL_SYSTEM_PROMPT,
+        account_failure, align_official_messages, classify, conversation_key, hex,
+        is_account_failure_code, metadata, project_id, quota_exhausted, reset_millis,
+        session_id_for, uuid32_stable, AccountFailure, OFFICIAL_SYSTEM_PROMPT,
     };
     use agent2api_wasm_sdk::json;
     use sha2::{Digest, Sha256};
@@ -1673,5 +1964,75 @@ mod tests {
         let unsupported = classify(451, &json!({ "message": "region blocked" }));
         assert_eq!(unsupported["kind"], "fatal");
         assert_eq!(unsupported["status"], 451);
+
+        let suspended = classify(
+            403,
+            &json!({ "message": "您的账户因多次异常使用记录而被暂时暂停。访问权限将于2026年12月31日12:14恢复。" }),
+        );
+        assert_eq!(suspended["kind"], "fatal");
+        assert_eq!(suspended["status"], 403);
+
+        let plain_forbidden = classify(403, &json!({ "message": "Forbidden" }));
+        assert_eq!(plain_forbidden["kind"], "token_expired");
+
+        let not_whitelisted = classify(403, &json!({ "code": 4050, "message": "not allowed" }));
+        assert_eq!(not_whitelisted["kind"], "fatal");
+        assert_eq!(not_whitelisted["upstream_code"], 4050);
+    }
+
+    #[test]
+    fn provider_metadata_declares_standard_error_semantics() {
+        let meta = metadata();
+        let semantics = meta["error_semantics"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        let has = |name: &str, code: &str| {
+            semantics.iter().any(|item| {
+                item["semantic"].as_str() == Some(name)
+                    && item["codes"]
+                        .as_array()
+                        .is_some_and(|codes| codes.iter().any(|value| value.as_str() == Some(code)))
+            })
+        };
+        assert!(has("relogin_required", "deveco_token_rejected"));
+        assert!(has("relogin_required", "deveco_relogin"));
+        assert!(has("service_restricted", "deveco_service_restricted"));
+        assert!(has("verification_required", "deveco_verification_required"));
+        assert!(has("account_ineligible", "deveco_account_ineligible"));
+        assert!(has("account_ineligible", "deveco_region_blocked"));
+        assert!(has("quota_exhausted", "deveco_quota_exhausted"));
+        assert!(has("no_usage_retry", "deveco_usage_empty"));
+        assert!(meta["error_rules"].as_array().is_some_and(|rules| !rules.is_empty()));
+    }
+
+    #[test]
+    fn account_failure_detection_separates_restriction_from_invalid_token() {
+        assert_eq!(
+            account_failure("您的账户因多次异常使用记录而被暂时暂停。访问权限将于2026年12月31日12:14恢复。", None),
+            Some(AccountFailure::ServiceRestricted)
+        );
+        assert_eq!(
+            account_failure("请先完成实名认证后再使用", None),
+            Some(AccountFailure::VerificationRequired)
+        );
+        assert_eq!(
+            account_failure("account not whitelisted", None),
+            Some(AccountFailure::AccountIneligible)
+        );
+        assert_eq!(
+            account_failure("", Some(4050)),
+            Some(AccountFailure::AccountIneligible)
+        );
+        assert_eq!(account_failure("", Some(4051)), Some(AccountFailure::AccountIneligible));
+        assert_eq!(account_failure("用户修改的审核状态非法", Some(124002)), None);
+        assert_eq!(account_failure("Forbidden", None), None);
+        assert!(is_account_failure_code(Some("deveco_service_restricted")));
+        assert!(!is_account_failure_code(Some("deveco_token_rejected")));
+    }
+
+    #[test]
+    fn quota_exhausted_requires_explicit_quota_wording() {
+        assert!(quota_exhausted("今日额度已用尽，请明天再试"));
+        assert!(quota_exhausted("quota exhausted"));
+        assert!(!quota_exhausted("请求过于频繁，请稍后再试"));
+        assert!(!quota_exhausted("rate limit exceeded"));
     }
 }

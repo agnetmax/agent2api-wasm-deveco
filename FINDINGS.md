@@ -275,3 +275,17 @@ Content-Length: <n>
 - 会话键改为在替换之后计算：同一对话即使来自不同宿主、宿主 system prompt 变化，也保持同一个 `Session-Id`；替换前升级的旧对话会换一次新 `Session-Id`。
 - 不伪造官方动态段（模型行 / `<env>` / `<available_skills>` / turn 标记）：这些是官方 TUI 读取本机后生成的，插件没有等价环境，伪造反而会与真实设备画像冲突。
 - 补单测 `official_system_prompt_matches_deveco_tui_0_2_6`、`host_systems_are_replaced_by_official_template`、`conversation_key_is_stable_across_host_system_prompts`，`cargo test --lib` 13 项全过。
+
+## 0.0.26：接入 Agent2API 3.7.6/3.7.7 错误语义（2026-12-27）
+
+- 最新 SDK 的 main 分支仍是 `06f39dd`（2026-12-06）；新能力在 `beta` 分支 `0d99d0a`（2026-12-27 18:30），宿主 `v3.7.6` / `v3.7.7` 已支持。为了继续兼容旧宿主，这次不升级 SDK 依赖，直接在 `provider.info` 写标准 `error_semantics` 字段（旧宿主会忽略未知字段，安全）。
+- 新增错误语义映射：
+  - `relogin_required`：`deveco_relogin`、`deveco_jwt_rejected`、`deveco_login_expired`、`deveco_token_rejected`
+  - `service_restricted`：`deveco_service_restricted`（403 的“暂时暂停 / 多次异常使用 / 封禁 / 受限 / 访问权限将于…恢复”等）
+  - `verification_required`：`deveco_verification_required`（实名认证 / 身份验证 / 人脸验证等）
+  - `account_ineligible`：`deveco_account_ineligible`（白名单 / 未开通 / 审核未通过 / 4050 / 4051）、`deveco_region_blocked`
+  - `quota_exhausted`：`deveco_quota_exhausted`（仅明确“额度已用尽 / quota exhausted”等文案时；普通 429 限流仍为 `deveco_quota_limited`）
+  - `no_usage_retry`：`deveco_usage_empty`
+- `forward` / `usage_report` / `exchange_with` 的 401 与 403 已拆开：401 才按 token 失效重登；403 先用文案和业务码识别账号受限/实名/白名单，返回对应专用错误码与 HTTP 403，不误报成 token 过期。`classify` 对这类 403 返回封闭枚举内的 `fatal`，避免宿主触发刷新；124002 “用户修改的审核状态非法”仍按普通鉴权失败处理，不误判为白名单问题。
+- 检查了 `login.callback.v1`：声明后宿主会校验 `login.callback` 的 `url` 必须带 `state=<flow>` 或路径为 `/api/session/login/wasm-callback/<flow>`，而华为 1004 的回跳固定是 `http://localhost:<port>/callback?tempToken=...&siteId=...`（没有 `state`），声明后现有自动/手工回调都会被宿主拒绝，因此 0.0.26 不声明它，继续保留 10101 端口方案。仅把 `allowed_hosts` 扩为 `["cn.devecostudio.huawei.com", "huawei.com"]`，避免内嵌窗口跳转 `oauth-login` / `developer` 等华为登录域名时被拦。
+- `desktop.credentials.declarative.v1`、`login.webview-capture.v1`、`crypto.pow.v1` 对当前 DevEco 链路无直接收益，暂不接入；`webview-capture` 的 `login_ui` 新布尔项在 3.7.7 WASM 登录响应里也未透传。

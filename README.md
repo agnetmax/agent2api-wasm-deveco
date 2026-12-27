@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.25-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.26-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -35,6 +35,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
 - **登录**：四个入口并排——华为账号网页登录、粘贴 JwtToken（自动续期）、粘贴 AccessToken（一次性）、导入凭据文件（明文 JSON / 密文配置包）。
+- **账户错误语义**：`provider.info` 声明 `error_semantics`，按宿主 3.7.6/3.7.7 新协议区分重新登录、账号暂停/受限、实名验证、白名单/审核不通过、额度用尽与额度空窗口；403 暂停/实名/白名单提示不再误判为 token 过期。网页登录白名单补齐 `*.huawei.com` 登录域名。
 
 ## 模型
 
@@ -136,7 +137,7 @@ Accept: */*
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
 - 模型目录：`GET /codeGenie/modelConfig?localVersion=0&pluginVersion=CLI.0.2.6`，`Authorization: Bearer <access>`、`User-Agent: deveco/0.2.6`、`Accept: */*`。
 - 额度：`POST /sse/codeGenie/queryUsageQuota`，`Chat-Id` 每次都换新，`lang: en`，body `{}`。
-- 错误分类：`classify` 严格返回 provider-protocol 的 `ErrorClass`（`token_expired` / `quota_limited` / `content_blocked` / `fatal` 四档）；401/403 触发刷新令牌重试，429 交给宿主冷却换号，上游错误原文与 `upstream_code` 原样透传。
+- 错误分类：`classify` 严格返回 provider-protocol 的 `ErrorClass`（`token_expired` / `quota_limited` / `content_blocked` / `fatal` 四档）。401 判 token 过期并走刷新；403 的账号暂停/实名/白名单提示返回 `fatal` 并保留原文，不再触发刷新；429 交给宿主冷却换号（明确额度用尽时标记 `deveco_quota_exhausted`）；上游错误原文与 `upstream_code` 原样透传。`provider.info` 同时声明标准 `error_semantics`，供宿主按账号受限、实名/审核、重登、额度耗尽等语义处理。
 - 官方还有 `POST /codeGenie/cli/trace/upload`（`Authorization: <裸 access，无 Bearer>`、`deviceid`、`sender: deveco-code`），插件不上报。
 
 ## 编译
