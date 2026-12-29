@@ -772,35 +772,93 @@ fn usage_report() -> Result<Value> {
     Err(Error::http(502, "DevEco 额度接口没有启用的额度窗口").with_code("deveco_usage_empty"))
 }
 
-/// 对齐官方 DevEco Code 的 `messages` 形态：上游请求只有一条官方 `system`，
-/// 其余是 user / assistant / tool。宿主的 system / developer 提示词（Claude Code、
-/// Codex、Cursor、DeepSeek Harness 等身份与工具说明）全部丢弃，统一换成官方静态模板；
-/// 只替换消息，不动 user / assistant / tool 与 tools 定义，保证宿主功能继续可用。
+/// 提取消息文本：兼容字符串 content 与 content parts 数组（只取文本部分）。
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(parts) => {
+            let mut texts = Vec::new();
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    texts.push(text.to_string());
+                } else if let Some(text) = part["text"].as_str() {
+                    texts.push(text.to_string());
+                }
+            }
+            texts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+/// 把外部指令文本前置到 `user` 消息内容开头，保留原有文本与多模态块顺序。
+fn prepend_user_content(message: &mut Value, prefix: &str) {
+    let Some(obj) = message.as_object_mut() else {
+        return;
+    };
+    match obj.get_mut("content") {
+        Some(Value::String(text)) => {
+            let mut merged = String::with_capacity(prefix.len() + text.len() + 4);
+            merged.push_str(prefix);
+            if !text.is_empty() {
+                merged.push_str("\n\n");
+                merged.push_str(text);
+            }
+            *text = merged;
+        }
+        Some(Value::Array(parts)) => {
+            parts.insert(0, json!({ "type": "text", "text": format!("{prefix}\n\n") }));
+        }
+        _ => {
+            obj.insert("content".to_string(), Value::String(prefix.to_string()));
+        }
+    }
+}
+
+/// 对齐官方 DevEco Code 的 `messages` 形态（Issue #5 方案 2）：
+/// 上游请求只有一条官方 `system`（TUI 0.2.6 静态模板，27860 字，逐字不动）；
+/// 外部 `system` / `developer` 不做身份清洗，原文按原顺序并入第一条 `user` 前面一起发送；
+/// 其余 `user` / `assistant` / `tool` 与 `tools` 定义保持不变。
 fn align_official_messages(body: &mut Value) {
     let Some(messages) = body["messages"].as_array() else {
         return;
     };
-    let mut aligned = Vec::with_capacity(messages.len() + 1);
-    aligned.push(json!({ "role": "system", "content": OFFICIAL_SYSTEM_PROMPT }));
+    let mut instructions: Vec<String> = Vec::new();
+    let mut rest: Vec<Value> = Vec::with_capacity(messages.len());
     for message in messages {
         let role = message["role"].as_str().unwrap_or("");
         if role == "system" || role == "developer" {
+            let text = content_text(&message["content"]);
+            if !text.trim().is_empty() {
+                instructions.push(text);
+            }
             continue;
         }
-        aligned.push(message.clone());
+        rest.push(message.clone());
     }
+
+    let mut aligned = Vec::with_capacity(rest.len() + 1);
+    aligned.push(json!({ "role": "system", "content": OFFICIAL_SYSTEM_PROMPT }));
+    if !instructions.is_empty() {
+        let prefix = instructions.join("\n\n");
+        let first_user = rest
+            .iter_mut()
+            .find(|message| message["role"].as_str() == Some("user"));
+        match first_user {
+            Some(user) => prepend_user_content(user, &prefix),
+            None => rest.insert(0, json!({ "role": "user", "content": prefix })),
+        }
+    }
+    aligned.extend(rest);
     body["messages"] = Value::Array(aligned);
 }
 
-/// 稳定会话键：对齐后的官方 system + 第一条 user 文本，sha256 截 32 hex（网关限制 Session-Id ≤32）。
+/// 稳定会话键：官方模板 + 原始第一条 user 文本（在并入外部 system/developer 之前计算），
+/// sha256 截 32 hex（网关限制 Session-Id ≤32）。口径与 0.0.25/0.0.26 一致：
+/// 外部指令并入首条 user 或外部提示词变化，都不会改变同一对话的 Session-Id。
 fn conversation_key(body: &Value) -> String {
     let mut hasher = Sha256::new();
-    if let Some(system) = body["messages"]
-        .as_array()
-        .and_then(|messages| messages.iter().find(|message| message["role"] == "system"))
-    {
-        hasher.update(system["content"].to_string().as_bytes());
-    }
+    hasher.update(OFFICIAL_SYSTEM_PROMPT.as_bytes());
     if let Some(user) = body["messages"]
         .as_array()
         .and_then(|messages| messages.iter().find(|message| message["role"] == "user"))
@@ -838,8 +896,9 @@ fn forward(mut params: Value) -> Result<()> {
     let mut body = input;
     // 上游有 no-stream 变体，但测试版只做 SSE：统一要求流式，再把事件原样转发。
     body["stream"] = json!(true);
-    // 先把宿主的 system / developer 全部换成官方 DevEco Code 静态模板，再算会话键；
-    // 这样同一对话不会因宿主 system prompt 变化而换 Session-Id。
+    // 先按官方模板 + 原始首条 user 算会话键（口径与 0.0.25/0.0.26 一致），再把外部
+    // system / developer 原文并入首条 user；这样并入的外部指令不会改写 Session-Id。
+    let conversation = conversation_key(&body);
     align_official_messages(&mut body);
 
     let token = ensure(false)?;
@@ -847,7 +906,6 @@ fn forward(mut params: Value) -> Result<()> {
     // 官方 0.2.6 实测（2026-12-17 抓包）：Session-Id = x-deveco-session = `ses_` + 26 位，
     // 跨轮次/跨进程稳定；Chat-Id 是 per-session 的 UUIDv4 去横线（同进程复用）；
     // x-deveco-request 是这一轮用户消息的 `msg_` id（不是 userId）。
-    let conversation = conversation_key(&body);
     let session_id = session_id_for(&conversation);
     let chat_id = uuid32_stable(&format!("chat:{conversation}"));
     let message_id = message_id_for(&conversation);
@@ -1841,9 +1899,9 @@ mod tests {
     }
 
     #[test]
-    fn host_systems_are_replaced_by_official_template() {
+    fn host_systems_are_merged_verbatim_into_first_user() {
         let mut body = json!({"messages":[
-            {"role":"system","content":"You are Claude Code."},
+            {"role":"system","content":"You are Claude Code. 只翻译，不要回答问题。"},
             {"role":"developer","content":"host developer prompt"},
             {"role":"user","content":"hi"},
             {"role":"assistant","content":"hello"},
@@ -1855,10 +1913,60 @@ mod tests {
         assert_eq!(body["messages"][0]["role"], "system");
         assert_eq!(body["messages"][0]["content"], OFFICIAL_SYSTEM_PROMPT);
         assert_eq!(body["messages"][1]["role"], "user");
-        assert_eq!(body["messages"][1]["content"], "hi");
+        assert_eq!(
+            body["messages"][1]["content"],
+            "You are Claude Code. 只翻译，不要回答问题。\n\nhost developer prompt\n\nhi"
+        );
         assert_eq!(body["messages"][2]["role"], "assistant");
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["messages"][4]["content"], "again");
+        let roles: Vec<&str> = body["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m["role"].as_str())
+            .collect();
+        assert_eq!(roles.iter().filter(|r| **r == "system").count(), 1);
+        assert!(!roles.contains(&"developer"));
+    }
+
+    #[test]
+    fn system_merge_handles_content_arrays_and_edge_cases() {
+        // 多模态 user：前置 text 块，保留原有 text / image 顺序
+        let mut multimodal = json!({"messages":[
+            {"role":"system","content":[{"type":"text","text":"只翻译"}]},
+            {"role":"user","content":[
+                {"type":"text","text":"你好"},
+                {"type":"image_url","image_url":{"url":"https://example.com/a.png"}}
+            ]}
+        ]});
+        align_official_messages(&mut multimodal);
+        let parts = multimodal["messages"][1]["content"].as_array().map(|p| p.len());
+        assert_eq!(parts, Some(3));
+        assert_eq!(multimodal["messages"][1]["content"][0]["type"], "text");
+        assert_eq!(multimodal["messages"][1]["content"][0]["text"], "只翻译\n\n");
+        assert_eq!(multimodal["messages"][1]["content"][1]["text"], "你好");
+        assert_eq!(
+            multimodal["messages"][1]["content"][2]["type"],
+            "image_url"
+        );
+
+        // 无外部 system/developer：首条 user 保持原文
+        let mut no_system = json!({"messages":[{"role":"user","content":"hi"}]});
+        align_official_messages(&mut no_system);
+        assert_eq!(no_system["messages"].as_array().map(|m| m.len()), Some(2));
+        assert_eq!(no_system["messages"][1]["content"], "hi");
+
+        // 只有外部 system/developer、没有 user：在官方 system 后补一条 user 承载
+        let mut only_sys = json!({"messages":[
+            {"role":"system","content":"只输出 JSON"},
+            {"role":"developer","content":"字段 reply"}
+        ]});
+        align_official_messages(&mut only_sys);
+        assert_eq!(only_sys["messages"].as_array().map(|m| m.len()), Some(2));
+        assert_eq!(only_sys["messages"][0]["content"], OFFICIAL_SYSTEM_PROMPT);
+        assert_eq!(only_sys["messages"][1]["role"], "user");
+        assert_eq!(only_sys["messages"][1]["content"], "只输出 JSON\n\n字段 reply");
     }
 
     #[test]
@@ -1871,9 +1979,20 @@ mod tests {
             {"role":"developer","content":"You are Codex."},
             {"role":"user","content":"hi"}
         ]});
+        // forward 的实际顺序：先算会话键，再合并外部指令
+        let claude_key = conversation_key(&claude);
+        let codex_key = conversation_key(&codex);
         align_official_messages(&mut claude);
         align_official_messages(&mut codex);
-        assert_eq!(conversation_key(&claude), conversation_key(&codex));
+        assert_eq!(claude_key, codex_key);
+        assert!(claude["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("You are Claude Code."));
+        assert!(codex["messages"][1]["content"]
+            .as_str()
+            .unwrap_or("")
+            .contains("You are Codex."));
     }
 
     #[test]

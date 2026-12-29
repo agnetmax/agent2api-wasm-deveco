@@ -289,3 +289,16 @@ Content-Length: <n>
 - `forward` / `usage_report` / `exchange_with` 的 401 与 403 已拆开：401 才按 token 失效重登；403 先用文案和业务码识别账号受限/实名/白名单，返回对应专用错误码与 HTTP 403，不误报成 token 过期。`classify` 对这类 403 返回封闭枚举内的 `fatal`，避免宿主触发刷新；124002 “用户修改的审核状态非法”仍按普通鉴权失败处理，不误判为白名单问题。
 - 检查了 `login.callback.v1`：声明后宿主会校验 `login.callback` 的 `url` 必须带 `state=<flow>` 或路径为 `/api/session/login/wasm-callback/<flow>`，而华为 1004 的回跳固定是 `http://localhost:<port>/callback?tempToken=...&siteId=...`（没有 `state`），声明后现有自动/手工回调都会被宿主拒绝，因此 0.0.26 不声明它，继续保留 10101 端口方案。仅把 `allowed_hosts` 扩为 `["cn.devecostudio.huawei.com", "huawei.com"]`，避免内嵌窗口跳转 `oauth-login` / `developer` 等华为登录域名时被拦。
 - `desktop.credentials.declarative.v1`、`login.webview-capture.v1`、`crypto.pow.v1` 对当前 DevEco 链路无直接收益，暂不接入；`webview-capture` 的 `login_ui` 新布尔项在 3.7.7 WASM 登录响应里也未透传。
+
+## 0.0.27：外部 system / developer 降级并入首条 user（2026-12-29，Issue #5）
+
+- 背景：0.0.25 / 0.0.26 把客户端全部 `system` / `developer` 丢弃、只发官方 27860 字模板，导致翻译（“只翻译，不要回答问题”）、固定 JSON、自定义角色（如自称 Kiwi）等依赖 `system` 的客户端失效（见 GitHub Issue #5）。但直接保留外部 `system`（0.0.24 行为）又存在非官方提示词触发上游风控的风险。
+- 本版按 Issue #5 建议 2 落地，**不做身份清洗、不加开关**：
+  - `messages[0]` 仍是唯一一条官方 `system`（`OFFICIAL_SYSTEM_PROMPT` 27860 字逐字不变）。
+  - 外部 `system` 与 `developer` 的文本按原顺序提取（兼容字符串与 text content parts），原文用 `\n\n` 拼接后前置到第一条 `user` 内容前，外部 `system` / `developer` 节点不再出现在上游消息列表里。
+  - 第一条 `user.content` 为数组时在索引 0 插入 `text` 块，保留后续图片等多模态块；没有任何 `user` 但有外部指令时，在官方 `system` 后补一条 `user` 承载；外部指令为空时不动首条 `user`。
+- `Session-Id` 稳定口径保持不变：`conversation_key` 在 `align_official_messages` 之前计算，哈希 `OFFICIAL_SYSTEM_PROMPT` + **原始**第一条 `user` 文本，与 0.0.25 / 0.0.26 完全一致——既不会因并入外部指令而改变现有会话的 `Session-Id`，也不会因外部 system 里时间/目录变化而换会话。
+- 已知边界（README 同步说明）：
+  - 外部指令从 `system` 降级为 `user` 内的文本，模型侧优先级低于官方 `system`；“只翻译 / 只输出 JSON / 项目规则”等一般可生效，但与官方身份硬冲突的角色设定仍以官方 `system` 优先。
+  - 官方 27860 字模板约 6.4k token 的固定开销仍在，这是保留官方 `system` 防封的固有成本。
+- 测试：新增/更新 `host_systems_are_merged_verbatim_into_first_user`、`system_merge_handles_content_arrays_and_edge_cases`、`conversation_key_is_stable_across_host_system_prompts`。

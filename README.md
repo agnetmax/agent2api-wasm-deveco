@@ -15,7 +15,7 @@ Agent2API → 插件 → 从 GitHub 仓库安装：
 或从 [Releases](https://github.com/1720609125/agent2api-wasm-deveco/releases) 下载：
 
 ```text
-agent2api-wasm-deveco-0.0.26-wasm32-unknown-unknown.zip
+agent2api-wasm-deveco-0.0.27-wasm32-unknown-unknown.zip
 ```
 
 本地安装：插件 → 更多 → 从文件安装。
@@ -31,7 +31,7 @@ https://gitee.com/agentmax/agent2api-plugin-source/raw/master/catalog.json
 ## 功能
 
 - **对话**：DevEco Code 的 OpenAI 兼容 SSE 通道，模型放请求体 `model` 字段。按官方 0.2.6 实测对齐：`Session-Id` / `x-deveco-session` 用 `ses_` + 26 位（12 位 hex + 14 位 base62，同一对话稳定），`Chat-Id` 用 32 位无连字符 UUIDv4，`x-deveco-request` 每轮带 `msg_` + 26 位的用户消息 ID，`x-deveco-project` 带 40 位 hex 项目 ID。
-- **官方 system 模板**：客户端发来的 `system` / `developer` 提示词全部丢弃，统一替换为 DevEco Code TUI 0.2.6（build agent）的静态官方模板：`You are DevEco Code...`（14454 字）+ `# ArkTS / ArkUI codegen rules`（13405 字），共 27860 字，SHA-256 `baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092`。只保留客户端的 `user` / `assistant` / `tool` 消息与 `tools` 定义；`Session-Id` 按替换后的官方 system + 首条 user 计算，客户端提示词变化不会换会话。
+- **官方 system 模板 + 外部指令并入 user（0.0.27 起，Issue #5）**：`messages[0]` 固定为 DevEco Code TUI 0.2.6（build agent）的静态官方模板：`You are DevEco Code...`（14454 字）+ `# ArkTS / ArkUI codegen rules`（13405 字），共 27860 字，SHA-256 `baee23faaaf2d235f48b273c209add644a040f5d1d25b64557309a62a3a0d092`。客户端发来的 `system` / `developer` 提示词**不再丢弃，也不做身份清洗**，按原顺序原文合并到第一条 `user` 消息内容前面一起发送，原 `system` / `developer` 节点移除，上游只出现 `system` / `user` / `assistant` / `tool` 角色；`user` 为 content 数组时在首部插入 text 块，不动多模态内容、`tools` 定义与历史消息。注意：外部指令降级为 `user` 文本后，模型侧优先级低于官方 `system`（例如与“你是 DevEco Code”硬冲突的身份要求可能不会完全服从，但翻译、JSON 输出格式、项目规则等一般可正常生效）；官方 27860 字模板本身约带来 6.4k 固定 prompt token 开销。
 - **模型目录**：添加首个账号后自动刷新；`models.list` 首次读取也会拉远程目录并按账号缓存 24 小时。接口失败时保留内置三条。
 - **额度**：账号页可查 DevEco 的 24 小时共享 Token 池，显示剩余 / 总量、`有效期 24 小时` 与重置倒计时。
 - **登录**：四个入口并排——华为账号网页登录、粘贴 JwtToken（自动续期）、粘贴 AccessToken（一次性）、导入凭据文件（明文 JSON / 密文配置包）。
@@ -131,7 +131,7 @@ Accept: */*
 ```
 
 - 模型只放 body 的 `model` 字段，**路径不带模型段**；带 `/v2/<model>/...` 会 404。
-- 官方 system：TUI 抓包 `messages[0]` 的 27860 字静态模板（`You are DevEco Code...` + `# ArkTS / ArkUI codegen rules`）逐字固定；其后由官方 TUI 运行时追加的模型行、`<env>`、`<available_skills>` 与 turn 标记属于本机环境信息，插件不伪造，只发送静态模板。宿主的 `system` / `developer` 消息不会被转发。
+- 官方 system：TUI 抓包 `messages[0]` 的 27860 字静态模板（`You are DevEco Code...` + `# ArkTS / ArkUI codegen rules`）逐字固定；其后由官方 TUI 运行时追加的模型行、`<env>`、`<available_skills>` 与 turn 标记属于本机环境信息，插件不伪造，只发送静态模板。宿主的 `system` / `developer` 不以原角色转发，其原文并入第一条 `user` 内容前（0.0.27 起）。
 - 会话复用：`Session-Id`（= `x-deveco-session`）跨轮次、跨进程稳定；`Chat-Id` 是进程内按 sessionID 缓存的随机 UUIDv4，重启进程续聊同一 `Session-Id` 时会换新 `Chat-Id`；`x-deveco-request` 每轮是新的 `msg_` 消息 ID（不是 userId）。
 - 释放队列：`POST /sse/codeGenie/exitSessionQueue?modelId=<model>`，只带 `Authorization` / `Chat-Id` / `Content-Type` / `Session-Id` / `User-Agent: deveco/0.2.6`，body 为空。
 - 续期：`GET /authrouter/auth/api/jwToken/check`（头 `refresh`、`jwtToken`），POST 会 401 / `124002`。
